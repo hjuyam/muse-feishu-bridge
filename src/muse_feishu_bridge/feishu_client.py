@@ -4,17 +4,48 @@
   交给调用方（cli.listen 会写入收件箱）。入站支持文本 / 富文本(post) /
   图片 / 文件 / 音频(audio) / 视频(media) / 合并转发(merge_forward)；
   图片、文件、音频、视频附件可按 key 下载（后三者 content 均为 file_key 形态）。
-- 发：HTTP API 发文本消息回指定会话。
+- 发：HTTP API 发文本消息回指定会话；发文件分两步：先调 im/v1/files
+  上传本地文件拿 file_key，再发一条 file 类型消息（send-file）。
 - 引用：事件自带 parent_id（被引用/被回复消息的 message_id），
   get_message 可按 id 取单条消息内容（被引用的原文）。
 """
 from __future__ import annotations
 
 import json
+import os
 from typing import Callable
 
 import lark_oapi as lark
+
+# 代理补丁：本机出网必须走 egress 代理（https_proxy 环境变量）。
+# lark-oapi 1.9.0 的 ws 客户端显式把 websockets.connect(proxy=None)，
+# 直连会在本机报 SSL WRONG_VERSION_NUMBER；实测走环境代理能连通。
+# 这里在 import 时把它的 _ws_connect_kwargs 换成走环境代理的版本，
+# HTTP 部分（requests）本来就走环境代理，不用动。
+try:
+    from lark_oapi.ws import client as _ws_client
+
+    _orig_ws_connect_kwargs = _ws_client._ws_connect_kwargs
+
+    def _ws_connect_kwargs_via_proxy(connection_headers=None):
+        kwargs = _orig_ws_connect_kwargs(connection_headers)
+        kwargs.pop("proxy", None)
+        proxy = (
+            os.environ.get("https_proxy")
+            or os.environ.get("HTTPS_PROXY")
+            or os.environ.get("all_proxy")
+            or os.environ.get("ALL_PROXY")
+        )
+        if proxy:
+            kwargs["proxy"] = proxy
+        return kwargs
+
+    _ws_client._ws_connect_kwargs = _ws_connect_kwargs_via_proxy
+except Exception:
+    pass
 from lark_oapi.api.im.v1 import (
+    CreateFileRequest,
+    CreateFileRequestBody,
     CreateMessageReactionRequest,
     CreateMessageReactionRequestBody,
     CreateMessageRequest,
@@ -295,6 +326,69 @@ class FeishuBridge:
         if not resp.success():
             raise RuntimeError(f"飞书发送失败: code={resp.code} msg={resp.msg}")
         return resp.data.message_id
+
+    # 发文件上限：与下载上限一致，单个文件 50MB（飞书接口上限）。
+    MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+
+    def upload_file(self, path: str) -> str:
+        """上传本地文件到飞书，返回 file_key（POST im/v1/files）。
+
+        file_type 用 "stream"（通用文件）；飞书另支持 opus/mp4/pdf/doc/
+        xls/ppt 等专用类型，通用场景 stream 即可。文件不存在或超过
+        50MB 直接抛错，不发请求。失败抛 RuntimeError。
+        """
+        from pathlib import Path
+
+        p = Path(path)
+        if not p.is_file():
+            raise RuntimeError(f"上传失败: 文件不存在 ({path})")
+        if p.stat().st_size > self.MAX_UPLOAD_BYTES:
+            raise RuntimeError(
+                f"上传失败: 文件超过 {self.MAX_UPLOAD_BYTES // 1024 // 1024}MB 上限 ({path})"
+            )
+        with p.open("rb") as f:
+            request = (
+                CreateFileRequest.builder()
+                .request_body(
+                    CreateFileRequestBody.builder()
+                    .file_type("stream")
+                    .file_name(p.name)
+                    .file(f)
+                    .build()
+                )
+                .build()
+            )
+            resp = self._client.im.v1.file.create(request)
+        if not resp.success():
+            raise RuntimeError(f"上传文件失败: code={resp.code} msg={resp.msg}")
+        return resp.data.file_key
+
+    def send_file(self, chat_id: str, file_key: str) -> str:
+        """往指定会话发一条 file 类型消息（content 只带 file_key），
+        返回飞书 message_id。失败抛 RuntimeError。"""
+        request = (
+            CreateMessageRequest.builder()
+            .receive_id_type("chat_id")
+            .request_body(
+                CreateMessageRequestBody.builder()
+                .receive_id(chat_id)
+                .msg_type("file")
+                .content(json.dumps({"file_key": file_key}, ensure_ascii=False))
+                .build()
+            )
+            .build()
+        )
+        resp = self._client.im.v1.message.create(request)
+        if not resp.success():
+            raise RuntimeError(f"飞书发送文件失败: code={resp.code} msg={resp.msg}")
+        return resp.data.message_id
+
+    def send_file_path(self, chat_id: str, path: str) -> tuple[str, str]:
+        """两步合一：先上传本地文件拿 file_key，再发 file 消息。
+        返回 (飞书 message_id, file_key)。"""
+        file_key = self.upload_file(path)
+        return self.send_file(chat_id, file_key), file_key
+
 
     def add_reaction(self, message_id: str, emoji_type: str = "Get") -> str:
         """给一条消息加表情回复（Get=已收到，DONE=处理完），返回 reaction_id。

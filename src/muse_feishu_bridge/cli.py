@@ -4,6 +4,7 @@
     python -m muse_feishu_bridge.cli listen          # 长连接收消息 → 写收件箱（阻塞）
     python -m muse_feishu_bridge.cli send --chat oc_xxx --text "你好"
     python -m muse_feishu_bridge.cli send --chat oc_xxx --text "你好" --inbox-message-id om_xxx
+    python -m muse_feishu_bridge.cli send-file --chat oc_xxx --file 本地文件路径
     python -m muse_feishu_bridge.cli enqueue --chat oc_xxx --text "处理中…" [--kind progress]
     python -m muse_feishu_bridge.cli flush            # 手动跑一次发件队列
     python -m muse_feishu_bridge.cli history         # 查看收件箱未处理消息
@@ -373,6 +374,26 @@ def cmd_send(args) -> int:
     return 0
 
 
+def cmd_send_file(args) -> int:
+    """发一个本地文件：先上传拿 file_key，再发 file 类型消息（同步直发，
+    不走文本发件队列——队列目前只处理文本条目）。
+
+    成功打印"已发送，message_id="；失败 exit 1，不标 done。
+    """
+    from .feishu_client import FeishuBridge
+
+    cfg = load_config(args.config)
+    bridge = FeishuBridge(cfg.feishu.app_id, cfg.feishu.app_secret,
+                          on_message=lambda m: None)
+    try:
+        mid, file_key = bridge.send_file_path(args.chat, args.file)
+    except RuntimeError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    print(f"已发送，message_id={mid} file_key={file_key}")
+    return 0
+
+
 def cmd_enqueue(args) -> int:
     """只写发件队列、立即返回（进度播报用，不阻塞、不触发 done）。"""
     from pathlib import Path
@@ -500,6 +521,9 @@ def main(argv=None) -> int:
                    help="reply=最终回复（发出后走 DONE 闭环），progress=进度播报（只管发）")
     e.add_argument("--inbox-message-id", default="",
                    help="kind=reply 时对应的收件箱消息 id，用于幂等去重与 DONE 闭环")
+    f = sub.add_parser("send-file", help="发一个本地文件（先上传拿 file_key，再发 file 消息）")
+    f.add_argument("--chat", required=True, help="chat_id，如 oc_xxx")
+    f.add_argument("--file", required=True, help="本地文件路径，单个文件上限 50MB")
     sub.add_parser("flush", help="手动跑一次发件队列发送（调试/兜底）")
     r = sub.add_parser("react", help="给一条消息加表情反馈（Get=已收到，DONE=处理完）")
     r.add_argument("--message-id", required=True, help="飞书 message_id，如 om_xxx")
@@ -515,7 +539,7 @@ def main(argv=None) -> int:
     g.add_argument("--message-id", required=True, help="飞书 message_id，如 om_xxx")
     args = p.parse_args(argv)
     return {"doctor": cmd_doctor, "listen": cmd_listen,
-            "send": cmd_send, "enqueue": cmd_enqueue, "flush": cmd_flush,
+            "send": cmd_send, "send-file": cmd_send_file, "enqueue": cmd_enqueue, "flush": cmd_flush,
             "react": cmd_react,
             "react-batch": cmd_react_batch,
             "unreact": cmd_unreact, "history": cmd_history,
